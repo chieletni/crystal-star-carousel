@@ -1,0 +1,652 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>クリスタル 星のメリーゴーランド</title>
+<style>
+html,body{margin:0;padding:0}
+body{min-height:100vh;display:flex;justify-content:center;align-items:center;background:#0b0705;color:#f3e9d8;font-family:"Hiragino Mincho ProN","Yu Mincho",serif,system-ui,-apple-system,sans-serif}
+.stage{display:flex;flex-direction:column;align-items:center;gap:12px;padding:12px 0}
+canvas{display:block;width:480px;max-width:94vw;height:auto;border-radius:18px;box-shadow:0 16px 40px rgba(0,0,0,.7),0 0 0 1px rgba(255,220,170,.08);background:#0d0806}
+.controls{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;max-width:94vw}
+button{padding:9px 15px;border:1px solid rgba(255,225,180,.35);border-radius:999px;background:linear-gradient(180deg,rgba(255,236,205,.16),rgba(255,210,150,.06));color:#f6e8cf;font-weight:600;font-size:13px;cursor:pointer;letter-spacing:.03em;-webkit-tap-highlight-color:transparent;font-family:system-ui,-apple-system,sans-serif}
+button:active{background:rgba(255,220,170,.25)}
+button.sub{border-color:rgba(255,255,255,.15);color:#cbbfae}
+.status{font-size:12px;opacity:.75;font-family:system-ui,-apple-system,sans-serif}
+</style>
+</head>
+<body>
+<div class="stage">
+  <canvas id="starCarousel" width="480" height="560"></canvas>
+  <div class="controls">
+    <button id="ledBtn">💡 LEDランプ ON / OFF</button>
+    <button id="musicBtn">♪ オルゴール再生 / 停止</button>
+    <button id="rebuildBtn" class="sub">↻ 組み上げ直し</button>
+  </div>
+  <div id="status" class="status">状態: 組み上げ中...</div>
+</div>
+<script>
+// ===== 古いSafari向けの保険 =====
+if (!CanvasRenderingContext2D.prototype.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function (x, y, w, h, r) {
+    this.moveTo(x + r, y);
+    this.arcTo(x + w, y, x + w, y + h, r);
+    this.arcTo(x + w, y + h, x, y + h, r);
+    this.arcTo(x, y + h, x, y, r);
+    this.arcTo(x, y, x + w, y, r);
+    this.closePath();
+  };
+}
+var raf = window.requestAnimationFrame || window.webkitRequestAnimationFrame || function (f) { return setTimeout(function () { f(Date.now()); }, 16); };
+
+var W = 480, H = 560;
+var canvas = document.getElementById("starCarousel");
+var ctx = canvas.getContext("2d");
+var statusEl = document.getElementById("status");
+var dpr = 1;
+var bgCanvas = document.createElement("canvas");
+
+// ===== 状態 =====
+var hash = (location.hash || "").toLowerCase();
+var ledOn = hash.indexOf("off") < 0;
+var ledLevel = ledOn ? 1 : 0;           // なめらかに点灯/消灯
+var buildProgress = hash.indexOf("done") >= 0 ? 1 : 0;
+var BUILD_SEC = 5.5;
+var bm = hash.match(/build=([0-9.]+)/); if (bm) { buildProgress = parseFloat(bm[1]); BUILD_SEC = 1e9; } // 確認用
+var rot = 0;                            // 回転角
+var lastT = 0, clock = 0;
+
+// ===== 形の定数 =====
+var CX = 240;
+var TILT = 0.2;                         // 見下ろし角（楕円のつぶれ具合）
+var APEX_Y = 122, RIM_Y = 202, CAN_R = 172;
+var BASE_TOP = 404, BASE_BOT = 448, BASE_R = 152;
+var TIER_TOP = 388, TIER_R = 124;
+var ORBIT_R = 122, STAR_Y = 296, STAR_N = 6;
+var DROP_N = 18;
+
+function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function stage(p, a, b) { var t = clamp((p - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
+function hash01(n) { var x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); }
+
+function ellipsePath(x, y, rx, ry) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(1, ry / rx);
+  ctx.arc(0, 0, rx, 0, Math.PI * 2);
+  ctx.restore();
+}
+// 楕円形の放射グラデーション光（bloom）
+function glow(x, y, rx, ry, color, alpha) {
+  if (alpha <= 0.003) return;
+  ctx.save();
+  ctx.translate(x, y); ctx.scale(1, ry / rx);
+  var g = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+  g.addColorStop(0, "rgba(" + color + "," + alpha + ")");
+  g.addColorStop(0.35, "rgba(" + color + "," + (alpha * 0.45) + ")");
+  g.addColorStop(1, "rgba(" + color + ",0)");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, rx, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+// ガラスの色: s=明るさ(0-1), a=不透明度, tint=プリズムのにじみ(-1〜1)
+function glass(s, a, tint) {
+  s = clamp(s, 0, 1); tint = tint || 0;
+  var L = ledLevel;
+  // 点灯時: 琥珀〜温白色   消灯時: くすんだ透明ガラス
+  var r1 = lerp(105, 255, s), g1 = lerp(62, 242, s), b1 = lerp(28, 222, Math.pow(s, 1.4));
+  var r0 = lerp(34, 190, s), g0 = lerp(34, 186, s), b0 = lerp(40, 190, s);
+  var r = lerp(r0, r1, L), g = lerp(g0, g1, L), b = lerp(b0, b1, L);
+  if (tint > 0) { r = lerp(r, 205, tint * 0.35); g = lerp(g, 225, tint * 0.35); b = lerp(b, 255, tint * 0.5); }
+  else if (tint < 0) { r = lerp(r, 255, -tint * 0.3); g = lerp(g, 185, -tint * 0.3); b = lerp(b, 215, -tint * 0.35); }
+  var al = a * lerp(0.55, 1, L);
+  return "rgba(" + (r | 0) + "," + (g | 0) + "," + (b | 0) + "," + al.toFixed(3) + ")";
+}
+
+// ===== 背景（ボケ＋木のテーブル）は一度だけ描いておく =====
+function buildBackground() {
+  bgCanvas.width = W * dpr; bgCanvas.height = H * dpr;
+  var b = bgCanvas.getContext("2d");
+  b.setTransform(dpr, 0, 0, dpr, 0, 0);
+  var g = b.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#120a06"); g.addColorStop(0.55, "#1d110a"); g.addColorStop(0.75, "#140b06"); g.addColorStop(1, "#070403");
+  b.fillStyle = g; b.fillRect(0, 0, W, H);
+  // 奥の暖かい部屋あかり
+  var rg = b.createRadialGradient(W * 0.5, 250, 10, W * 0.5, 250, 360);
+  rg.addColorStop(0, "rgba(120,70,30,0.35)"); rg.addColorStop(1, "rgba(60,30,10,0)");
+  b.fillStyle = rg; b.fillRect(0, 0, W, H);
+  // ボケ玉
+  b.globalCompositeOperation = "lighter";
+  for (var i = 0; i < 46; i++) {
+    var x = hash01(i * 3.1) * W, y = 20 + hash01(i * 7.7) * 380;
+    var r = 10 + hash01(i * 1.3) * 34;
+    var warm = hash01(i * 5.5);
+    var col = warm > 0.25 ? (warm > 0.7 ? "255,190,110" : "255,150,70") : "255,225,180";
+    var a = 0.035 + hash01(i * 9.9) * 0.1;
+    // テーブルより下には少なめ
+    if (y > 400) a *= 0.4;
+    var bg = b.createRadialGradient(x, y, r * 0.2, x, y, r);
+    bg.addColorStop(0, "rgba(" + col + "," + a + ")");
+    bg.addColorStop(0.78, "rgba(" + col + "," + (a * 0.85) + ")");
+    bg.addColorStop(1, "rgba(" + col + ",0)");
+    b.fillStyle = bg; b.beginPath(); b.arc(x, y, r, 0, Math.PI * 2); b.fill();
+  }
+  b.globalCompositeOperation = "source-over";
+  // 木のテーブル
+  var TY = 416;
+  var tg = b.createLinearGradient(0, TY, 0, H);
+  tg.addColorStop(0, "rgba(46,26,13,0)"); tg.addColorStop(0.08, "#2c180b"); tg.addColorStop(0.5, "#1e1008"); tg.addColorStop(1, "#0b0603");
+  b.fillStyle = tg; b.fillRect(0, TY, W, H - TY);
+  // 木目（遠近感で奥ほど細かく）
+  for (var k = 0; k < 70; k++) {
+    var yy = TY + 6 + Math.pow(k / 70, 1.6) * (H - TY);
+    b.beginPath();
+    for (var x2 = -10; x2 <= W + 10; x2 += 12) {
+      var w = Math.sin(x2 * 0.013 + k * 1.7) * 1.6 + Math.sin(x2 * 0.041 + k) * 0.7;
+      if (x2 === -10) b.moveTo(x2, yy + w); else b.lineTo(x2, yy + w);
+    }
+    var light = hash01(k * 2.3) > 0.5;
+    b.strokeStyle = light ? "rgba(120,72,36," + (0.08 + hash01(k) * 0.1) + ")" : "rgba(0,0,0," + (0.15 + hash01(k) * 0.2) + ")";
+    b.lineWidth = 0.6 + hash01(k * 4.1) * 1.4;
+    b.stroke();
+  }
+  // テーブルのつやの帯
+  var sh = b.createLinearGradient(0, TY, 0, TY + 30);
+  sh.addColorStop(0, "rgba(255,190,120,0.10)"); sh.addColorStop(1, "rgba(255,190,120,0)");
+  b.fillStyle = sh; b.fillRect(0, TY, W, 30);
+  // 周辺減光（ビネット）
+  var vg = b.createRadialGradient(W / 2, H * 0.48, H * 0.3, W / 2, H * 0.48, H * 0.78);
+  vg.addColorStop(0, "rgba(0,0,0,0)"); vg.addColorStop(1, "rgba(0,0,0,0.6)");
+  b.fillStyle = vg; b.fillRect(0, 0, W, H);
+}
+
+function resize() {
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  // 画面に収まるように（縦長画面・横長画面どちらでも）
+  var maxW = Math.min(480, window.innerWidth * 0.94, (window.innerHeight - 130) * W / H);
+  canvas.style.width = Math.max(240, maxW) + "px";
+  buildBackground();
+}
+window.addEventListener("resize", resize);
+
+// ===== 回転体（ろくろ形）の多面カット描画 =====
+// rings: [{y, r}], n: 面数, rotA: 回転, shadeFn(mid, ringIdx, segIdx, front) -> fillStyle
+function lathe(rings, n, rotA, shadeFn, strokeA, oy) {
+  oy = oy || 0;
+  var faces = [];
+  for (var k = 0; k < rings.length - 1; k++) {
+    var A = rings[k], B = rings[k + 1];
+    for (var j = 0; j < n; j++) {
+      var a0 = rotA + j * 2 * Math.PI / n, a1 = rotA + (j + 1) * 2 * Math.PI / n;
+      var mid = (a0 + a1) / 2;
+      faces.push({ k: k, j: j, mid: mid, d: Math.sin(mid), pts: [
+        CX + Math.cos(a0) * A.r, A.y + oy + Math.sin(a0) * A.r * TILT,
+        CX + Math.cos(a1) * A.r, A.y + oy + Math.sin(a1) * A.r * TILT,
+        CX + Math.cos(a1) * B.r, B.y + oy + Math.sin(a1) * B.r * TILT,
+        CX + Math.cos(a0) * B.r, B.y + oy + Math.sin(a0) * B.r * TILT] });
+    }
+  }
+  faces.sort(function (p, q) { return p.d - q.d; });
+  for (var i = 0; i < faces.length; i++) {
+    var f = faces[i], p = f.pts;
+    ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(p[2], p[3]); ctx.lineTo(p[4], p[5]); ctx.lineTo(p[6], p[7]); ctx.closePath();
+    ctx.fillStyle = shadeFn(f.mid, f.k, f.j, f.d);
+    ctx.fill();
+    if (strokeA > 0) {
+      ctx.strokeStyle = "rgba(255,246,228," + (strokeA * (0.35 + 0.65 * Math.max(0, f.d)) * lerp(0.5, 1, ledLevel)) + ")";
+      ctx.lineWidth = 0.6; ctx.stroke();
+    }
+  }
+}
+var LIGHT_AZ = Math.PI / 2 + 0.7; // 手前やや左から
+
+
+// 縦溝つきの透明な円筒（台座）
+function drawFluted(y1, y2, r1, r2, n, oy) {
+  var L = ledLevel;
+  ctx.save();
+  // 胴の輪郭
+  ctx.beginPath();
+  ctx.moveTo(CX - r1, y1 + oy);
+  ctx.lineTo(CX - r2, y2 + oy);
+  ctx.save(); ctx.translate(CX, y2 + oy); ctx.scale(1, TILT); ctx.arc(0, 0, r2, Math.PI, 0, true); ctx.restore();
+  ctx.lineTo(CX + r1, y1 + oy);
+  ctx.save(); ctx.translate(CX, y1 + oy); ctx.scale(1, TILT); ctx.arc(0, 0, r1, 0, Math.PI, false); ctx.restore();
+  ctx.closePath();
+  var g = ctx.createLinearGradient(0, y1 + oy - r1 * TILT, 0, y2 + oy + r2 * TILT);
+  g.addColorStop(0, glass(0.95, 0.55));
+  g.addColorStop(0.45, glass(0.62, 0.38));
+  g.addColorStop(0.8, glass(0.5, 0.32));
+  g.addColorStop(1, glass(0.85, 0.5));
+  ctx.fillStyle = g; ctx.fill();
+  ctx.clip();
+  // リブ: 明るい稜線と暗い溝
+  for (var j = 0; j < n; j++) {
+    var a = (j + 0.5) * 2 * Math.PI / n;
+    var d = Math.sin(a);
+    if (d < 0) continue;
+    var xa = CX + Math.cos(a) * r1, xb = CX + Math.cos(a) * r2;
+    var ya = y1 + oy + d * r1 * TILT, yb = y2 + oy + d * r2 * TILT;
+    var lam = 0.5 + 0.5 * Math.cos(a - LIGHT_AZ);
+    var wRib = Math.max(0.6, 2 * Math.PI / n * r1 * d * 0.5);
+    var hi = ctx.createLinearGradient(0, ya, 0, yb);
+    var ah = (0.25 + 0.55 * lam) * lerp(0.45, 1, L) * (0.4 + 0.6 * d);
+    var tint = (j % 9 === 4) ? 0.7 : ((j % 13 === 7) ? -0.7 : 0);
+    hi.addColorStop(0, glass(1, ah, tint)); hi.addColorStop(0.5, glass(0.85, ah * 0.55, tint)); hi.addColorStop(1, glass(1, ah * 0.9, tint));
+    ctx.strokeStyle = hi; ctx.lineWidth = wRib * 0.55;
+    ctx.beginPath(); ctx.moveTo(xa, ya); ctx.lineTo(xb, yb); ctx.stroke();
+    var sh = Math.cos(a + Math.PI / n) * 0; // 溝の影
+    var xa2 = CX + Math.cos(a + Math.PI / n) * r1, xb2 = CX + Math.cos(a + Math.PI / n) * r2;
+    ctx.strokeStyle = "rgba(40,22,8," + (0.25 + 0.2 * (1 - lam)) * (0.5 + 0.5 * d) + ")"; ctx.lineWidth = Math.max(0.5, wRib * 0.25);
+    ctx.beginPath(); ctx.moveTo(xa2, ya); ctx.lineTo(xb2, yb); ctx.stroke();
+  }
+  // 中からの光（台座の中心が明るい）
+  ctx.globalCompositeOperation = "lighter";
+  glow(CX, (y1 + y2) / 2 + oy + r1 * TILT * 0.6, r1 * 0.9, (y2 - y1) * 1.2, "255,205,130", 0.35 * L);
+  ctx.restore();
+}
+
+// ===== 台座 =====
+function drawBase(alpha, oy) {
+  if (alpha <= 0) return;
+  ctx.save(); ctx.globalAlpha = alpha;
+  // 接地影とテーブルへの映り込み
+  glow(CX, BASE_BOT + 30, 210, 36, "0,0,0", 0.55);
+  ctx.globalCompositeOperation = "lighter";
+  glow(CX, BASE_BOT + 34 + oy, 230, 46, "255,170,80", 0.22 * ledLevel + 0.02);
+  ctx.globalCompositeOperation = "source-over";
+  // 縦の溝（リブ）のある胴
+  drawFluted(BASE_TOP, BASE_BOT, BASE_R, BASE_R - 4, 56, oy);
+  // 胴の下ふち
+  ctx.beginPath(); ctx.save(); ctx.translate(CX, BASE_BOT + oy); ctx.scale(1, TILT); ctx.arc(0, 0, BASE_R - 4, 0, Math.PI); ctx.restore();
+  ctx.strokeStyle = glass(0.9, 0.5); ctx.lineWidth = 1.2; ctx.stroke();
+  // 上面（クリーム色に光る）
+  ctx.beginPath(); ellipsePath(CX, BASE_TOP + oy, BASE_R, BASE_R * TILT);
+  var tg = ctx.createRadialGradient(CX, BASE_TOP + oy, 10, CX, BASE_TOP + oy, BASE_R);
+  tg.addColorStop(0, glass(1, 0.95)); tg.addColorStop(0.7, glass(0.78, 0.85)); tg.addColorStop(1, glass(0.55, 0.8));
+  ctx.fillStyle = tg; ctx.fill();
+  ctx.strokeStyle = glass(1, 0.8); ctx.lineWidth = 1.4; ctx.stroke();
+  // 上段（小さい段）
+  drawFluted(TIER_TOP, BASE_TOP, TIER_R, TIER_R + 2, 44, oy);
+  ctx.beginPath(); ellipsePath(CX, TIER_TOP + oy, TIER_R, TIER_R * TILT);
+  var tg2 = ctx.createRadialGradient(CX, TIER_TOP + oy, 4, CX, TIER_TOP + oy, TIER_R);
+  tg2.addColorStop(0, glass(1, 1)); tg2.addColorStop(1, glass(0.7, 0.85));
+  ctx.fillStyle = tg2; ctx.fill();
+  ctx.strokeStyle = glass(1, 0.9); ctx.lineWidth = 1.2; ctx.stroke();
+  // 上面の放射状カット
+  ctx.strokeStyle = "rgba(255,250,235," + (0.12 + 0.18 * ledLevel) + ")"; ctx.lineWidth = 0.7;
+  for (var i = 0; i < 24; i++) {
+    var a = i * Math.PI / 12 + rot * 0.15;
+    ctx.beginPath();
+    ctx.moveTo(CX + Math.cos(a) * 30, TIER_TOP + oy + Math.sin(a) * 30 * TILT);
+    ctx.lineTo(CX + Math.cos(a) * TIER_R * 0.97, TIER_TOP + oy + Math.sin(a) * TIER_R * TILT * 0.97);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// ===== 中心の柱（溝つき・光る） =====
+function drawColumn(prog) {
+  if (prog <= 0) return;
+  var top = lerp(TIER_TOP, RIM_Y - 30, prog);
+  lathe([{ y: top, r: 13 }, { y: TIER_TOP - 2, r: 13 }], 12, rot, function (mid, k, j, d) {
+    var s = 0.55 + 0.35 * Math.cos(mid - LIGHT_AZ) + ((j % 2) ? 0.15 : -0.1) + 0.3 * ledLevel;
+    return glass(s, 0.55 + 0.3 * Math.max(0, d));
+  }, 0.5);
+  // 足元の飾りリング
+  lathe([{ y: TIER_TOP - 14, r: 15 }, { y: TIER_TOP - 6, r: 21 }, { y: TIER_TOP, r: 19 }], 12, rot, function (mid, k, j, d) {
+    return glass(0.6 + 0.35 * Math.cos(mid - LIGHT_AZ + k) + 0.2 * ledLevel, 0.8);
+  }, 0.5);
+  // 芯の光
+  ctx.save(); ctx.globalCompositeOperation = "lighter";
+  var g = ctx.createLinearGradient(CX - 14, 0, CX + 14, 0);
+  var ca = 0.1 + 0.6 * ledLevel;
+  g.addColorStop(0, "rgba(255,200,120,0)"); g.addColorStop(0.5, "rgba(255,236,200," + ca + ")"); g.addColorStop(1, "rgba(255,200,120,0)");
+  ctx.fillStyle = g; ctx.fillRect(CX - 14, top, 28, TIER_TOP - top);
+  glow(CX, (top + TIER_TOP) / 2, 60, (TIER_TOP - top) * 0.7, "255,190,100", 0.18 * ledLevel);
+  ctx.restore();
+}
+
+// ===== 天蓋 =====
+function canopyPt(t, a, oy) {
+  var r = CAN_R * t;
+  var y = APEX_Y + (RIM_Y - APEX_Y) * Math.pow(t, 0.92);
+  return [CX + Math.cos(a) * r, y + oy + Math.sin(a) * r * TILT];
+}
+function drawCanopy(alpha, oy) {
+  if (alpha <= 0) return;
+  ctx.save(); ctx.globalAlpha = alpha;
+  var K = 5, M = 30, T0 = 0.1;
+  var faces = [];
+  function tt(k) { return T0 + (1 - T0) * k / K; }
+  for (var k = 0; k < K; k++) {
+    var o = (k % 2) * 0.5;
+    for (var j = 0; j < M; j++) {
+      var s = 2 * Math.PI / M;
+      var aA = rot + (j + o) * s, aB = rot + (j + 1 + o) * s, aC = rot + (j + 0.5 + o) * s, aD = rot + (j + 1.5 + o) * s;
+      faces.push({ up: 1, k: k, j: j, mid: aC, p: [canopyPt(tt(k), aA, oy), canopyPt(tt(k), aB, oy), canopyPt(tt(k + 1), aC, oy)] });
+      faces.push({ up: 0, k: k, j: j, mid: aB, p: [canopyPt(tt(k + 1), aC, oy), canopyPt(tt(k + 1), aD, oy), canopyPt(tt(k), aB, oy)] });
+    }
+  }
+  for (var i = 0; i < faces.length; i++) faces[i].d = Math.sin(faces[i].mid) + faces[i].k * 0.02;
+  faces.sort(function (p, q) { return p.d - q.d; });
+  for (i = 0; i < faces.length; i++) {
+    var f = faces[i], p = f.p;
+    var h = hash01(f.k * 97 + f.j * 13 + f.up * 7);
+    var dir = Math.cos(f.mid - LIGHT_AZ);
+    // 回転につれて面がきらっと光る
+    var shimmer = Math.pow(0.5 + 0.5 * Math.sin(f.mid * 4 + f.k * 1.9 + h * 6.28 - clock * 0.8), 8);
+    var s = 0.26 + 0.34 * dir + (f.up ? 0.2 : -0.12) + (h - 0.5) * 0.3 + 0.6 * shimmer + 0.16 * ledLevel + f.k * 0.03;
+    ctx.beginPath(); ctx.moveTo(p[0][0], p[0][1]); ctx.lineTo(p[1][0], p[1][1]); ctx.lineTo(p[2][0], p[2][1]); ctx.closePath();
+    ctx.fillStyle = glass(s, 0.62 + 0.25 * Math.max(0, f.d), h > 0.86 ? 0.8 : (h < 0.1 ? -0.8 : 0));
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,248,232," + ((0.18 + 0.35 * shimmer) * lerp(0.55, 1, ledLevel)) + ")";
+    ctx.lineWidth = 0.6; ctx.stroke();
+  }
+  // てっぺんの小さな面
+  ctx.beginPath(); ellipsePath(CX, APEX_Y + oy + 1, CAN_R * T0, CAN_R * T0 * TILT);
+  ctx.fillStyle = glass(0.85, 0.9); ctx.fill();
+  // ギザギザのクリスタルのふち
+  var teeth = [];
+  var TN = 40;
+  for (var q = 0; q < TN; q++) {
+    var a0 = rot + q * 2 * Math.PI / TN, a1 = rot + (q + 1) * 2 * Math.PI / TN, am = (a0 + a1) / 2;
+    teeth.push({ a0: a0, a1: a1, am: am, d: Math.sin(am) });
+  }
+  teeth.sort(function (p, q2) { return p.d - q2.d; });
+  for (i = 0; i < teeth.length; i++) {
+    var t = teeth[i];
+    var P0 = canopyPt(1, t.a0, oy), P1 = canopyPt(1, t.a1, oy), Pm = canopyPt(1.015, t.am, oy);
+    var tip = [Pm[0], Pm[1] + 15];
+    var sd = Math.cos(t.am - LIGHT_AZ);
+    var sp = Math.pow(0.5 + 0.5 * Math.sin(t.am * 6 - clock * 1.1), 10);
+    ctx.beginPath(); ctx.moveTo(P0[0], P0[1]); ctx.lineTo(Pm[0], Pm[1]); ctx.lineTo(tip[0], tip[1]); ctx.closePath();
+    ctx.fillStyle = glass(0.55 + 0.25 * sd + 0.4 * sp + 0.2 * ledLevel, 0.8); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(Pm[0], Pm[1]); ctx.lineTo(P1[0], P1[1]); ctx.lineTo(tip[0], tip[1]); ctx.closePath();
+    ctx.fillStyle = glass(0.3 + 0.2 * sd + 0.2 * ledLevel, 0.75); ctx.fill();
+    ctx.strokeStyle = "rgba(255,248,230," + (0.25 + 0.3 * sp) * lerp(0.5, 1, ledLevel) + ")"; ctx.lineWidth = 0.5;
+    ctx.beginPath(); ctx.moveTo(P0[0], P0[1]); ctx.lineTo(tip[0], tip[1]); ctx.lineTo(P1[0], P1[1]); ctx.stroke();
+  }
+  // ふちの光るライン（手前側）
+  ctx.beginPath(); ctx.save(); ctx.translate(CX, RIM_Y + oy); ctx.scale(1, TILT); ctx.arc(0, 0, CAN_R, 0, Math.PI); ctx.restore();
+  ctx.strokeStyle = glass(1, 0.85); ctx.lineWidth = 1.6; ctx.stroke();
+  // 天蓋の内側からの光
+  ctx.globalCompositeOperation = "lighter";
+  glow(CX, RIM_Y + oy - 10, CAN_R * 0.95, 42, "255,200,120", 0.22 * ledLevel);
+  glow(CX, APEX_Y + oy + 30, 90, 40, "255,230,190", 0.14 * ledLevel);
+  ctx.restore();
+}
+
+// ===== てっぺんの尖った飾り（フィニアル） =====
+function drawFinial(alpha, oy) {
+  if (alpha <= 0) return;
+  ctx.save(); ctx.globalAlpha = alpha;
+  var by = APEX_Y + oy;
+  lathe([{ y: by - 74, r: 0 }, { y: by - 34, r: 8 }, { y: by - 22, r: 15 }, { y: by - 12, r: 11 }, { y: by - 6, r: 14 }, { y: by + 2, r: 9 }], 8, rot * 1.3, function (mid, k, j, d) {
+    var sp = Math.pow(0.5 + 0.5 * Math.cos(mid - LIGHT_AZ + k * 0.8), 3);
+    return glass(0.3 + 0.7 * sp + 0.15 * ledLevel + ((j % 2) ? 0.08 : -0.05), 0.85, (j === 2 && k === 1) ? 0.7 : 0);
+  }, 0.6);
+  ctx.globalCompositeOperation = "lighter";
+  glow(CX, by - 26, 34, 34, "255,225,170", 0.25 * ledLevel + 0.04);
+  ctx.restore();
+}
+
+// ===== 吊り下がるクリスタルのしずく =====
+function dropInfo(i) {
+  var a = rot + (i + 0.5) * 2 * Math.PI / DROP_N;
+  return { a: a, d: Math.sin(a) };
+}
+function drawDrop(i, alpha, oy) {
+  if (alpha <= 0) return;
+  var info = dropInfo(i);
+  var P = canopyPt(1.0, info.a, oy);
+  var sx = P[0], sy = P[1] + 13;
+  var sw = Math.sin(clock * 1.6 + i * 1.7) * 0.12 + Math.sin(clock * 0.7 + i) * 0.05;
+  var len = 10, cx = sx + Math.sin(sw) * len, cy = sy + Math.cos(sw) * len;
+  var sc = 0.85 + 0.15 * (info.d + 1) * 0.5;
+  ctx.save(); ctx.globalAlpha = alpha * (0.55 + 0.45 * (info.d + 1) / 2);
+  ctx.strokeStyle = "rgba(255,240,215,0.45)"; ctx.lineWidth = 0.7;
+  ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(cx, cy); ctx.stroke();
+  ctx.translate(cx, cy); ctx.rotate(-sw); ctx.scale(sc, sc);
+  // しずく形（八面体っぽく左右で明暗）
+  var top = 0, mid = 9, bot = 22, wv = 5.5;
+  var flick = Math.pow(0.5 + 0.5 * Math.sin(clock * 2.3 + i * 2.1), 12);
+  ctx.beginPath(); ctx.moveTo(0, top); ctx.lineTo(-wv, mid); ctx.lineTo(0, bot); ctx.closePath();
+  ctx.fillStyle = glass(0.75 + 0.25 * ledLevel, 0.85, (i % 5 === 1) ? 0.7 : 0); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(0, top); ctx.lineTo(wv, mid); ctx.lineTo(0, bot); ctx.closePath();
+  ctx.fillStyle = glass(0.35 + 0.2 * ledLevel, 0.8, (i % 7 === 3) ? -0.7 : 0); ctx.fill();
+  ctx.strokeStyle = "rgba(255,250,240," + lerp(0.35, 0.75, ledLevel) + ")"; ctx.lineWidth = 0.6;
+  ctx.beginPath(); ctx.moveTo(0, top); ctx.lineTo(-wv, mid); ctx.lineTo(0, bot); ctx.lineTo(wv, mid); ctx.closePath(); ctx.moveTo(-wv, mid); ctx.lineTo(wv, mid); ctx.stroke();
+  if (flick > 0.05) sparkle(-1.5, mid - 2, 9 * flick + 2, flick);
+  ctx.restore();
+}
+
+// きらめき（十字の光芒）
+function sparkle(x, y, r, a) {
+  ctx.save(); ctx.globalCompositeOperation = "lighter";
+  var g = ctx.createRadialGradient(x, y, 0, x, y, r * 0.6);
+  g.addColorStop(0, "rgba(255,255,250," + a + ")"); g.addColorStop(1, "rgba(255,230,190,0)");
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r * 0.6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "rgba(255,252,240," + (a * 0.9) + ")";
+  ctx.beginPath(); ctx.moveTo(x - r, y); ctx.lineTo(x, y - r * 0.08); ctx.lineTo(x + r, y); ctx.lineTo(x, y + r * 0.08); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(x, y - r); ctx.lineTo(x + r * 0.08, y); ctx.lineTo(x, y + r); ctx.lineTo(x - r * 0.08, y); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+// ===== 立体のクリスタルの星 =====
+var STAR_GEO = (function () {
+  var rim = [];
+  for (var i = 0; i < 10; i++) {
+    var r = i % 2 === 0 ? 1 : 0.44;
+    var a = i * Math.PI / 5 - Math.PI / 2;
+    rim.push([Math.cos(a) * r, Math.sin(a) * r, 0]);
+  }
+  return { rim: rim, f: [0, 0, 0.34], b: [0, 0, -0.34] };
+})();
+function rotP(p, yaw, pitch) {
+  var x = p[0] * Math.cos(yaw) + p[2] * Math.sin(yaw);
+  var z = -p[0] * Math.sin(yaw) + p[2] * Math.cos(yaw);
+  var y = p[1] * Math.cos(pitch) - z * Math.sin(pitch);
+  var z2 = p[1] * Math.sin(pitch) + z * Math.cos(pitch);
+  return [x, y, z2];
+}
+var LV = (function () { var v = [-0.45, -0.6, 0.66], l = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); return [v[0] / l, v[1] / l, v[2] / l]; })();
+var HV = (function () { var v = [LV[0], LV[1], LV[2] + 1], l = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); return [v[0] / l, v[1] / l, v[2] / l]; })();
+
+function drawStar(sx, sy, R, yaw, idx, alpha) {
+  if (alpha <= 0) return;
+  var pitch = -0.28;
+  var rim = [], i;
+  for (i = 0; i < 10; i++) rim.push(rotP(STAR_GEO.rim[i], yaw, pitch));
+  var F = rotP(STAR_GEO.f, yaw, pitch), B = rotP(STAR_GEO.b, yaw, pitch);
+  var faces = [];
+  for (i = 0; i < 10; i++) {
+    var p1 = rim[i], p2 = rim[(i + 1) % 10];
+    for (var s = 0; s < 2; s++) {
+      var c = s === 0 ? F : B;
+      var ux = p1[0] - c[0], uy = p1[1] - c[1], uz = p1[2] - c[2];
+      var vx = p2[0] - c[0], vy = p2[1] - c[1], vz = p2[2] - c[2];
+      var nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      var nl = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1; nx /= nl; ny /= nl; nz /= nl;
+      if (s === 1) { nx = -nx; ny = -ny; nz = -nz; }
+      // 法線が外向きになるよう調整（中心が前面のとき nz は前向き）
+      var cz = (c[2] + p1[2] + p2[2]) / 3;
+      var facing = nz;
+      if ((s === 0 && F[2] < 0) || (s === 1 && B[2] < 0)) { /* そのまま */ }
+      faces.push({ c: c, p1: p1, p2: p2, n: [nx, ny, nz], z: cz, facing: facing, light: i % 2 });
+    }
+  }
+  faces.sort(function (a, b) { return a.z - b.z; });
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  // 星の内側の光
+  ctx.globalCompositeOperation = "lighter";
+  glow(sx, sy, R * 2.1, R * 2.0, "255,200,120", 0.16 * ledLevel + 0.02);
+  ctx.globalCompositeOperation = "source-over";
+  var best = -1, bestP = null;
+  for (i = 0; i < faces.length; i++) {
+    var f = faces[i], n = f.n;
+    var front = n[2] > 0;
+    var lam = Math.max(0, n[0] * LV[0] + n[1] * LV[1] + n[2] * LV[2]);
+    var spec = Math.pow(Math.max(0, n[0] * HV[0] + n[1] * HV[1] + n[2] * HV[2]), 18);
+    var sh = 0.22 + 0.55 * lam + (f.light ? 0.12 : -0.06) + 0.25 * ledLevel;
+    var tint = ((i + idx) % 9 === 0) ? 0.8 : (((i + idx) % 13 === 5) ? -0.8 : 0);
+    ctx.beginPath();
+    ctx.moveTo(sx + f.c[0] * R, sy + f.c[1] * R);
+    ctx.lineTo(sx + f.p1[0] * R, sy + f.p1[1] * R);
+    ctx.lineTo(sx + f.p2[0] * R, sy + f.p2[1] * R);
+    ctx.closePath();
+    ctx.fillStyle = glass(sh, front ? 0.72 : 0.28, tint);
+    ctx.fill();
+    if (spec > 0.04 && front) { ctx.fillStyle = "rgba(255,253,245," + Math.min(0.85, spec) + ")"; ctx.fill(); }
+    ctx.strokeStyle = "rgba(255,250,238," + (front ? lerp(0.35, 0.7, ledLevel) : 0.15) + ")";
+    ctx.lineWidth = front ? 0.8 : 0.5; ctx.stroke();
+    if (front && spec > best) { best = spec; bestP = f.p1; }
+  }
+  // きらめき
+  var tw = Math.pow(0.5 + 0.5 * Math.sin(clock * 1.9 + idx * 2.7), 6);
+  if (bestP && (best > 0.15 || tw > 0.3)) sparkle(sx + bestP[0] * R, sy + bestP[1] * R, R * (0.35 + 0.6 * Math.max(best, tw)), 0.25 + 0.6 * Math.max(best * 0.8, tw) * lerp(0.5, 1, ledLevel));
+  ctx.restore();
+}
+
+// 透明なポール
+function drawPole(x, y1, y2, a) {
+  if (a <= 0) return;
+  var g = ctx.createLinearGradient(x - 2.5, 0, x + 2.5, 0);
+  g.addColorStop(0, "rgba(255,240,215," + (0.12 * a) + ")");
+  g.addColorStop(0.35, "rgba(255,250,240," + (lerp(0.45, 0.85, ledLevel) * a) + ")");
+  g.addColorStop(1, "rgba(140,100,60," + (0.2 * a) + ")");
+  ctx.fillStyle = g; ctx.fillRect(x - 2.5, y1, 5, y2 - y1);
+}
+
+// ===== 描画ループ =====
+var lastStatus = "";
+function render(now) {
+  now = now || 0;
+  var dt = lastT ? Math.min(0.05, (now - lastT) / 1000) : 0.016;
+  lastT = now; clock += dt;
+  rot += dt * 0.32;
+  ledLevel += ((ledOn ? 1 : 0) - ledLevel) * Math.min(1, dt * 5);
+  if (buildProgress < 1) buildProgress = Math.min(1, buildProgress + dt / BUILD_SEC);
+  var p = buildProgress;
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over";
+  ctx.drawImage(bgCanvas, 0, 0, W, H);
+
+  // 組み上げの各段階
+  var pBase = stage(p, 0, 0.18), pCol = stage(p, 0.14, 0.38), pCan = stage(p, 0.34, 0.58), pFin = stage(p, 0.54, 0.66);
+  var baseOy = (1 - pBase) * 30, canOy = -(1 - pCan) * 110;
+
+  // 部屋全体の暖かい光
+  ctx.globalCompositeOperation = "lighter";
+  glow(CX, 300, 260, 260, "255,160,70", 0.10 * ledLevel * pBase);
+  ctx.globalCompositeOperation = "source-over";
+
+  drawBase(pBase, baseOy);
+
+  // 星の位置
+  var stars = [];
+  for (var i = 0; i < STAR_N; i++) {
+    var th = rot + i * 2 * Math.PI / STAR_N;
+    var d = Math.sin(th);
+    var ps = stage(p, 0.68 + i * 0.035, 0.84 + i * 0.035);
+    var bob = Math.sin(rot * 3 + i * 2.1) * 13;
+    var x = CX + Math.cos(th) * ORBIT_R;
+    var yOff = d * ORBIT_R * TILT;
+    stars.push({ i: i, x: x, d: d, y: STAR_Y + yOff + bob - (1 - ps) * 70, ps: ps,
+      poleTop: canopyPt(ORBIT_R / CAN_R, th, canOy)[1] + 4, poleBot: TIER_TOP + yOff * (TIER_R / ORBIT_R) * 0.98 });
+  }
+  stars.sort(function (a, b) { return a.d - b.d; });
+
+  // 奥側のしずく
+  for (i = 0; i < DROP_N; i++) if (dropInfo(i).d < 0) drawDrop(i, stage(p, 0.6 + i * 0.008, 0.68 + i * 0.008), canOy);
+
+  function drawStarItem(s) {
+    var sc = 0.82 + 0.18 * (s.d + 1) * 0.5;
+    if (pCan > 0.95) drawPole(s.x, s.poleTop, s.poleBot, Math.min(1, (pCan - 0.95) * 20) * (0.55 + 0.45 * (s.d + 1) / 2));
+    drawStar(s.x, s.y, 33 * sc, Math.sin(clock * 0.9 + s.i * 1.3) * 0.85, s.i, s.ps);
+  }
+  for (i = 0; i < stars.length; i++) if (stars[i].d < 0) drawStarItem(stars[i]);
+  drawColumn(pCol);
+  for (i = 0; i < stars.length; i++) if (stars[i].d >= 0) drawStarItem(stars[i]);
+
+  drawCanopy(pCan, canOy);
+  drawFinial(pFin, canOy);
+  for (i = 0; i < DROP_N; i++) if (dropInfo(i).d >= 0) drawDrop(i, stage(p, 0.6 + i * 0.008, 0.68 + i * 0.008), canOy);
+
+  // 全体のブルーム
+  ctx.globalCompositeOperation = "lighter";
+  glow(CX, 300, 150, 190, "255,215,150", 0.07 * ledLevel * pCol);
+  glow(CX, BASE_TOP, 170, 50, "255,225,170", 0.12 * ledLevel * pBase);
+  ctx.globalCompositeOperation = "source-over";
+
+  var st = p < 1 ? "状態: 組み上げ中 (" + Math.round(p * 100) + "%)" :
+    "状態: 稼働中（クリスタル" + (ledOn ? "点灯" : "消灯") + "・オルゴール" + (isPlaying ? "演奏中" : "停止") + "）";
+  if (st !== lastStatus) { statusEl.textContent = st; lastStatus = st; }
+  raf(render);
+}
+
+// ===== オルゴール（Web Audio） =====
+var audioCtx = null, master = null, isPlaying = false, schedTimer = null, stepIdx = 0, nextTime = 0;
+var BEAT = 0.34;
+var MELODY = [
+  [523.25, 1], [659.25, 1], [783.99, 1], [1046.5, 1],
+  [987.77, 1], [783.99, 1], [659.25, 2],
+  [587.33, 1], [698.46, 1], [880.00, 1], [783.99, 1],
+  [659.25, 2], [523.25, 2]
+];
+function setupAudio() {
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  master = audioCtx.createGain(); master.gain.value = 0.5;
+  // 小さな箱の響き（短いディレイ）
+  var delay = audioCtx.createDelay(1.0); delay.delayTime.value = 0.19;
+  var fb = audioCtx.createGain(); fb.gain.value = 0.28;
+  var wet = audioCtx.createGain(); wet.gain.value = 0.25;
+  master.connect(audioCtx.destination);
+  master.connect(delay); delay.connect(fb); fb.connect(delay); delay.connect(wet); wet.connect(audioCtx.destination);
+}
+function tine(freq, t, vol) {
+  // オルゴールの櫛歯: 基音＋少しずれた倍音がすばやく減衰
+  var partials = [[1, 1, 1.8], [2.0, 0.18, 0.9], [4.2, 0.08, 0.35], [6.8, 0.03, 0.15]];
+  for (var i = 0; i < partials.length; i++) {
+    var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = "sine"; o.frequency.setValueAtTime(freq * partials[i][0], t);
+    var v = 0.2 * vol * partials[i][1];
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(v, t + 0.004);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + partials[i][2]);
+    o.connect(g); g.connect(master);
+    o.start(t); o.stop(t + partials[i][2] + 0.05);
+  }
+}
+function scheduler() {
+  while (nextTime < audioCtx.currentTime + 0.25) {
+    var n = MELODY[stepIdx % MELODY.length];
+    tine(n[0], nextTime, 1);
+    if (stepIdx % MELODY.length === 0 || stepIdx % MELODY.length === 7) tine(n[0] / 2, nextTime, 0.5);
+    nextTime += n[1] * BEAT * (1 + (Math.random() - 0.5) * 0.03);
+    stepIdx++;
+  }
+}
+function toggleMusic() {
+  if (isPlaying) { isPlaying = false; clearInterval(schedTimer); return; }
+  if (!audioCtx) setupAudio();
+  if (audioCtx.state === "suspended") audioCtx.resume();
+  isPlaying = true;
+  nextTime = audioCtx.currentTime + 0.05;
+  schedTimer = setInterval(scheduler, 60);
+  scheduler();
+}
+
+document.getElementById("ledBtn").addEventListener("click", function () { ledOn = !ledOn; });
+document.getElementById("musicBtn").addEventListener("click", toggleMusic);
+document.getElementById("rebuildBtn").addEventListener("click", function () { buildProgress = 0; });
+
+resize();
+raf(render);
+</script>
+</body>
+</html>
